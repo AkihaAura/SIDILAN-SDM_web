@@ -2,18 +2,26 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\DomainActionException;
 use App\Models\DataChangeRequest;
 use App\Models\MasterPegawai;
 use App\Models\User;
+use App\Services\DivisionSessionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\View\View;
 
 class AuthController extends Controller
 {
+    public function __construct(
+        private readonly DivisionSessionService $divisionSessionService
+    ) {
+    }
+
     public function showLogin(): View
     {
         return view('auth.login');
@@ -21,20 +29,57 @@ class AuthController extends Controller
 
     public function login(Request $request): RedirectResponse
     {
-        $credentials = $request->validate([
-            'name' => ['required', 'string'],
+        $validated = $request->validate([
+            'login' => ['required', 'string'],
             'password' => ['required', 'string'],
         ]);
 
-        if (Auth::attempt($credentials, $request->boolean('remember'))) {
-            $request->session()->regenerate();
+        $identifier = trim($validated['login']);
 
-            return redirect()->intended(route('home'));
+        $user = User::query()
+            ->where('email', $identifier)
+            ->orWhere('nip', $identifier)
+            ->first();
+
+        if (!$user || !Hash::check($validated['password'], $user->password)) {
+            return back()->withErrors([
+                'login' => 'Email/NIP atau password tidak sesuai.',
+            ])->onlyInput('login');
         }
 
-        return back()->withErrors([
-            'name' => 'Nama atau password tidak sesuai.',
-        ])->onlyInput('name');
+        if (!$user->is_active) {
+            return back()->withErrors([
+                'login' => 'Akun Anda sedang nonaktif. Hubungi Super Admin.',
+            ])->onlyInput('login');
+        }
+
+        Auth::guard('web')->login($user, $request->boolean('remember'));
+        $request->session()->regenerate();
+
+        if ($user->isDivisionAdmin()) {
+            try {
+                $this->divisionSessionService->claimDivisionSession($user, $request->session()->getId());
+            } catch (DomainActionException $e) {
+                Auth::guard('web')->logout();
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+
+                return back()->withErrors([
+                    'login' => $e->getMessage(),
+                ])->onlyInput('login');
+            }
+        }
+
+        return $this->redirectByRole($user);
+    }
+
+    public function redirectByRole(User $user): RedirectResponse
+    {
+        return match ($user->role) {
+            'super_admin' => redirect()->route('super_admin.index'),
+            'admin' => redirect()->route('admin.workspace'),
+            default => redirect()->route('portal.index'),
+        };
     }
 
     public function showRegister(): View
@@ -95,7 +140,7 @@ class AuthController extends Controller
         Auth::login($user);
         $request->session()->regenerate();
 
-        return redirect()->route('home')->with('status', 'Akun SIDILAN-SDM berhasil diaktifkan.');
+        return redirect()->route('portal.index')->with('status', 'Akun SIDILAN-SDM berhasil diaktifkan.');
     }
 
     public function requestDataChange(Request $request): RedirectResponse
@@ -131,10 +176,16 @@ class AuthController extends Controller
 
     public function logout(Request $request): RedirectResponse
     {
-        Auth::logout();
+        $user = $request->user();
+
+        if ($user) {
+            $this->divisionSessionService->releaseDivisionSession($user, $request->session()->getId());
+        }
+
+        Auth::guard('web')->logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 
-        return redirect()->route('landing');
+        return redirect()->route('login');
     }
 }
