@@ -15,6 +15,10 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        if ($trustedProxies = env('TRUSTED_PROXIES')) {
+            $middleware->trustProxies(at: $trustedProxies === '*' ? '*' : array_map('trim', explode(',', $trustedProxies)));
+        }
+
         $middleware->alias([
             'division.session' => \App\Http\Middleware\EnsureActiveDivisionSession::class,
             'role' => \App\Http\Middleware\EnsureUserRole::class,
@@ -38,8 +42,15 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $exceptions->render(function (HttpExceptionInterface $e, Request $request) {
             if ($e->getStatusCode() === 503 && ($request->is('api/*') || $request->expectsJson())) {
+                $message = trim($e->getMessage());
+                if ($message === '' || strcasecmp($message, 'Service Unavailable') === 0) {
+                    $message = 'Sistem sedang dalam pemeliharaan. Silakan coba beberapa saat lagi.';
+                }
+
                 return response()->json([
-                    'message' => $e->getMessage() ?: 'Sistem sedang dalam pemeliharaan. Silakan coba beberapa saat lagi.',
+                    'status' => 503,
+                    'maintenance' => true,
+                    'message' => $message,
                 ], 503);
             }
 
